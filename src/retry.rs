@@ -75,6 +75,13 @@ fn extract_registration_id_from_node_ref(node: &NodeRef<'_>) -> Option<u32> {
 /// We refuse to resend if the requester has already retried this many times.
 const MAX_RETRY_COUNT: u8 = 5;
 
+/// Hard ceiling on resends we actually perform per (chat, msg, requester),
+/// independent of the peer-echoed `count`. A device looping retry receipts
+/// (common under PN→LID churn) keeps the echoed count low, so MAX_RETRY_COUNT
+/// alone never fires; this is the real cap that stops the resend storm that
+/// trips AccountLocked. Generous enough for legitimate spaced redeliveries.
+const MAX_RESENDS_PER_MESSAGE: u32 = 8;
+
 /// Minimum retry count before we start tracking base keys.
 /// WhatsApp Web saves base key on retry 2, checks on retry > 2.
 const MIN_RETRY_FOR_BASE_KEY_CHECK: u8 = 2;
@@ -190,6 +197,13 @@ fn validate_retry_prekey_presence(
 
 // No retry_count in the key: concurrent receipts for the same participant must
 // serialize, otherwise two update_local_signal_session calls race on session state.
+/// Next resend tally for a (chat,msg,requester) key. Saturates so a wrapped
+/// counter can't silently re-open the cap.
+#[inline]
+fn next_resend_count(prev: Option<u32>) -> u32 {
+    prev.unwrap_or(0).saturating_add(1)
+}
+
 fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Jid) -> String {
     let mut key = String::with_capacity(message_id.len() + 64);
     chat.push_to(&mut key);
@@ -261,8 +275,9 @@ impl Client {
             log::debug!("Ignoring retry for {processing_key}: a retry is already in progress.");
             return Ok(());
         }
-        // processing_key isn't needed by name after this point — move it into
-        // the scopeguard instead of cloning again.
+        // Clone once for the resend cap below; the original moves into the
+        // scopeguard that clears the in-progress marker.
+        let resend_key = processing_key.clone();
         let pending = Arc::clone(&self.pending_retries);
         let _guard = scopeguard::guard((), move |()| {
             pending
@@ -270,6 +285,23 @@ impl Client {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&processing_key);
         });
+
+        // Hard cap on real resends. MAX_RETRY_COUNT above trusts the peer's
+        // echoed `count`, which a looping device can keep low; this counts the
+        // resends we actually commit to (tallied past the early returns below)
+        // and stops the storm before it trips AccountLocked. Check here — the
+        // tally happens once the send is committed, so cache-miss/status early
+        // returns don't consume the budget.
+        if self.resend_counts.get(&resend_key).await.unwrap_or(0) >= MAX_RESENDS_PER_MESSAGE {
+            warn!(
+                "Refusing resend of {} to {} in {}: exceeds resend cap {}",
+                message_id,
+                info.requester.observe(),
+                info.chat.observe(),
+                MAX_RESENDS_PER_MESSAGE
+            );
+            return Ok(());
+        }
 
         // A retry from a device missing from our registry signals a stale device
         // list for this user, so refresh it (rate-limited, dedup'd) to learn the
@@ -494,6 +526,13 @@ impl Client {
             info.chat.observe(),
             retry_count
         );
+
+        // Tally now that a real resend is committed (cache-miss and status
+        // early returns above don't reach here). Counting a committed attempt —
+        // not only a successful send_node — is deliberate: a session-prepare
+        // loop that keeps erroring is exactly the churn the cap must bound.
+        let resends = next_resend_count(self.resend_counts.get(&resend_key).await);
+        self.resend_counts.insert(resend_key, resends).await;
 
         if info.chat.is_group() {
             // Group retry: pairwise encrypt to failing device only (RetryMsgJob.js:71).
@@ -1322,6 +1361,62 @@ mod tests {
         // Second take should return None
         let taken_again = client.take_recent_message(&chat, &msg_id).await;
         assert!(taken_again.is_none());
+    }
+
+    #[test]
+    fn next_resend_count_saturates() {
+        assert_eq!(next_resend_count(None), 1);
+        assert_eq!(next_resend_count(Some(7)), 8);
+        // Saturates so a wrapped counter can't silently re-open the cap.
+        assert_eq!(next_resend_count(Some(u32::MAX)), u32::MAX);
+    }
+
+    /// Exercises the cap's data path against a real `resend_counts` cache: the
+    /// pre-resend gate `handle_retry_receipt` enforces allows exactly
+    /// MAX_RESENDS_PER_MESSAGE resends per (chat, msg, requester), then refuses.
+    /// Stronger than testing `next_resend_count` alone — it covers the cache
+    /// wiring (build_with_ttl, insert/get round-trip) and the gate expression.
+    #[tokio::test]
+    async fn resend_cap_gate_refuses_after_threshold() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let backend = crate::test_utils::create_test_backend().await;
+        let pm = Arc::new(
+            PersistenceManager::new(backend)
+                .await
+                .expect("persistence manager should initialize"),
+        );
+        let (client, _sync_rx) = Client::new_with_cache_config(
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            pm,
+            Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            Arc::new(MockHttpClient),
+            None,
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+
+        let chat: Jid = "120363021033254949@g.us".parse().expect("group jid");
+        let requester: Jid = "15551234567@s.whatsapp.net".parse().expect("requester jid");
+        let key = build_retry_processing_key(&chat, "RESENDCAP01", &requester);
+
+        // First MAX_RESENDS_PER_MESSAGE resends pass the gate and tally up.
+        for expected in 1..=MAX_RESENDS_PER_MESSAGE {
+            let refused =
+                client.resend_counts.get(&key).await.unwrap_or(0) >= MAX_RESENDS_PER_MESSAGE;
+            assert!(!refused, "resend #{expected} must be allowed");
+            let n = next_resend_count(client.resend_counts.get(&key).await);
+            assert_eq!(n, expected);
+            client.resend_counts.insert(key.clone(), n).await;
+        }
+
+        // The next receipt for the same key is refused by the same gate.
+        let refused = client.resend_counts.get(&key).await.unwrap_or(0) >= MAX_RESENDS_PER_MESSAGE;
+        assert!(refused, "resend past the cap must be refused");
+        assert_eq!(
+            client.resend_counts.get(&key).await,
+            Some(MAX_RESENDS_PER_MESSAGE)
+        );
     }
 
     #[tokio::test]
